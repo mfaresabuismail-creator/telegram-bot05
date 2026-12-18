@@ -47,6 +47,7 @@ PRODUCT_NAME = "أبقار هولشتاين حلوب"
 PRODUCT_ORIGIN = "هولندا وفرنسا وألمانيا"
 PRODUCT_AGE = "سنتان"
 PRODUCT_MILK = "40–45 لتر يومياً"
+SHIPPING_DAYS = 10
 
 PRICE_PER_HEAD = 1100
 ADVANCE_PER_HEAD = 220
@@ -134,6 +135,16 @@ def init_db():
                 last_seen TEXT NOT NULL
             )
         """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                order_id INTEGER,
+                sender TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
         con.commit()
     logger.info("قاعدة البيانات جاهزة عند المسار: %s", DB_PATH)
 
@@ -193,12 +204,45 @@ def get_order(order_id):
         ).fetchone()
 
 
+def get_latest_order_id_for_user(telegram_id):
+    with db_connect() as con:
+        row = con.execute(
+            "SELECT id FROM orders WHERE telegram_id=? ORDER BY id DESC LIMIT 1",
+            (telegram_id,)
+        ).fetchone()
+        return row["id"] if row else None
+
+
 def update_order_status(order_id, status):
     with db_connect() as con:
         con.execute(
             "UPDATE orders SET status=? WHERE id=?", (status, order_id)
         )
         con.commit()
+
+
+def save_message(telegram_id, order_id, sender, body):
+    with db_connect() as con:
+        con.execute("""
+            INSERT INTO messages (telegram_id, order_id, sender, body, created_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (
+            telegram_id, order_id, sender, body,
+            datetime.now(timezone.utc).isoformat()
+        ))
+        con.commit()
+
+
+def get_conversation_history(telegram_id, limit=15):
+    with db_connect() as con:
+        rows = con.execute("""
+            SELECT sender, body, created_at
+            FROM messages
+            WHERE telegram_id=?
+            ORDER BY id DESC
+            LIMIT ?
+        """, (telegram_id, limit)).fetchall()
+        return list(reversed(rows))
 
 
 # ============================================================
@@ -227,7 +271,13 @@ def admin_keyboard(order_id):
             InlineKeyboardButton("✅ قيد المعالجة", callback_data=f"status:{order_id}:قيد المعالجة"),
             InlineKeyboardButton("📦 تم التأكيد", callback_data=f"status:{order_id}:تم التأكيد"),
         ],
-        [InlineKeyboardButton("❌ مرفوض", callback_data=f"status:{order_id}:مرفوض")],
+        [
+            InlineKeyboardButton("❌ مرفوض", callback_data=f"status:{order_id}:مرفوض"),
+            InlineKeyboardButton("✉️ رد عبر البوت", callback_data=f"reply_user:{order_id}"),
+        ],
+        [
+            InlineKeyboardButton("📜 سجل المحادثة", callback_data=f"chat_history:{order_id}"),
+        ],
     ])
 
 
@@ -236,7 +286,8 @@ def format_wallet_message(order_id, total, advance_amount, balance_amount):
         f"💰 <b>حوّل 20% لإكمال طلبك #{order_id}</b>\n\n"
         f"• الإجمالي: <b>{total:,}$</b>\n"
         f"• المطلوب تحويله الآن (20%): <b>{advance_amount:,}$</b>\n"
-        f"• المتبقي بعد الوصول (80%): <b>{balance_amount:,}$</b>\n\n"
+        f"• المتبقي بعد الوصول (80%): <b>{balance_amount:,}$</b>\n"
+        f"• مدة الشحن التقديرية: <b>{SHIPPING_DAYS} أيام</b>\n\n"
         f"طريقة الدفع: <b>{PAYMENT_METHOD}</b>\n"
         "الشبكة: <b>TRC20</b>\n"
         f"Binance ID: <code>{BINANCE_ID}</code>\n"
@@ -253,7 +304,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.clear()
     await update.effective_message.reply_text(
         "🐄 <b>مرحباً بك في مؤسسة أبو نواف للمواشي</b>\n\n"
-        "متخصصون في تصدير الأبقار من أوروبا إلى الدول العربية.\n\n"
+        "متخصصون في تصدير الأبقار من أوروبا إلى الدول العربية.\n"
+        f"مدة الشحن التقديرية: <b>{SHIPPING_DAYS} أيام</b>.\n\n"
         "اختر الخدمة المطلوبة:",
         parse_mode=ParseMode.HTML,
         reply_markup=main_keyboard()
@@ -280,7 +332,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🐄 <b>{PRODUCT_NAME}</b>\n\n"
             f"• بلد المنشأ: {PRODUCT_ORIGIN}\n"
             f"• العمر: {PRODUCT_AGE}\n"
-            f"• إنتاج الحليب: {PRODUCT_MILK}\n\n"
+            f"• إنتاج الحليب: {PRODUCT_MILK}\n"
+            f"• مدة الشحن التقديرية: <b>{SHIPPING_DAYS} أيام</b>\n\n"
             f"💰 <b>السعر للرأس: {PRICE_PER_HEAD:,} دولار</b>\n"
             "السعر يشمل الشحن والتخليص وفق العرض المعتمد.\n\n"
             "🐮 عجول التسمين: غير متوفرة حالياً."
@@ -291,20 +344,22 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "💳 <b>شروط الدفع المعتمدة</b>\n\n"
             f"• إجمالي سعر الرأس: {PRICE_PER_HEAD:,}$\n"
             f"• الدفعة المقدمة 20%: {ADVANCE_PER_HEAD:,}$ للرأس.\n"
-            f"• المتبقي 80%: {BALANCE_PER_HEAD:,}$ للرأس، بعد وصول الأبقار إلى ميناء بلد العميل.\n\n"
+            f"• المتبقي 80%: {BALANCE_PER_HEAD:,}$ للرأس، بعد وصول الأبقار إلى ميناء الاستلام.\n"
+            f"• مدة الشحن التقديرية: <b>{SHIPPING_DAYS} أيام</b>\n\n"
             f"طريقة الدفع: <b>{PAYMENT_METHOD}</b>\n"
             f"Binance ID: <code>{BINANCE_ID}</code>\n"
             f"عنوان المحفظة:\n<code>{USDT_WALLET}</code>\n\n"
-            "يرجى عدم إرسال الدفعة قبل اعتماد الطلب وإصدار تأكيد رسمي."
+            "يرجى إتمام الحجز عبر «طلب تصدير / عرض سعر» ثم متابعة حالة الطلب."
         )
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard())
     elif data == "countries":
         text = "🌍 <b>وجهات التصدير</b>\n\n" + "\n".join(f"• {escape(c)}" for c in COUNTRIES)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard())
     elif data == "contact":
+        context.user_data["awaiting_support_message"] = True
         await query.edit_message_text(
             "☎️ <b>التواصل مع مؤسسة أبو نواف للمواشي</b>\n\n"
-            "للاستفسار أو متابعة الطلب، أرسل طلبك من زر «طلب تصدير / عرض سعر».",
+            "اكتب رسالتك الآن وسيتم إيصالها إلى الإدارة والرد عليك من البوت مباشرة.",
             parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard()
         )
@@ -318,6 +373,7 @@ async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     context.user_data["order"] = {}
+    context.user_data.pop("awaiting_support_message", None)
     await query.edit_message_text(
         "📝 <b>طلب تصدير / عرض سعر</b>\n\n1️⃣ اكتب الاسم الكامل:",
         parse_mode=ParseMode.HTML
@@ -372,7 +428,8 @@ async def order_quantity(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• الاسم: {escape(data['name'])}\n"
         f"• ميناء الاستلام: {escape(data['port'])}\n"
         f"• الهاتف: <code>{escape(data['contact'])}</code>\n"
-        f"• الكمية: {data['quantity']} رأس\n\n"
+        f"• الكمية: {data['quantity']} رأس\n"
+        f"• مدة الشحن التقديرية: <b>{SHIPPING_DAYS} أيام</b>\n\n"
         + format_wallet_message(order_id, total, advance, balance)
     )
     await update.message.reply_text(
@@ -387,6 +444,7 @@ async def order_quantity(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• ميناء الاستلام: {escape(data['port'])}\n"
         f"• الهاتف: <code>{escape(data['contact'])}</code>\n"
         f"• الكمية: {data['quantity']} رأس\n"
+        f"• مدة الشحن: {SHIPPING_DAYS} أيام\n"
         f"• الإجمالي: {total:,}$\n"
         f"• المطلوب (20%): {advance:,}$\n"
         f"• المتبقي (80%): {balance:,}$"
@@ -407,12 +465,13 @@ async def order_quantity(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("order", None)
-    await update.message.reply_text("تم إلغاء الطلب.", reply_markup=main_keyboard())
+    context.user_data.pop("admin_reply_order_id", None)
+    await update.message.reply_text("تم الإلغاء.", reply_markup=main_keyboard())
     return ConversationHandler.END
 
 
 # ============================================================
-# 7. لوحة المدير
+# 7. لوحة المدير + سجل المحادثة + الرد باسم البوت
 # ============================================================
 
 def is_admin(update: Update):
@@ -438,7 +497,61 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"• الكمية: {row['quantity']} رأس\n"
             f"• الإجمالي: {row['total_price']:,}$ (20%: {row['advance_amount']:,}$)"
         )
-        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard(row["id"]))
+        await update.message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard(row["id"])
+        )
+
+
+async def admin_reply_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update):
+        await query.answer("غير مصرح لك.", show_alert=True)
+        return
+
+    await query.answer()
+    _, order_id_raw = query.data.split(":", 1)
+    order_id = int(order_id_raw)
+    row = get_order(order_id)
+    if not row:
+        await query.message.reply_text(f"⚠️ الطلب #{order_id} غير موجود.")
+        return
+
+    context.user_data["admin_reply_order_id"] = order_id
+    await query.message.reply_text(
+        f"✉️ اكتب ردك الآن ليُرسل <b>من البوت</b> إلى العميل <b>{escape(row['customer_name'])}</b> "
+        f"(الطلب #{order_id}). أرسل /cancel للإلغاء.",
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def admin_chat_history_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update):
+        await query.answer("غير مصرح لك.", show_alert=True)
+        return
+
+    await query.answer()
+    _, order_id_raw = query.data.split(":", 1)
+    order_id = int(order_id_raw)
+    row = get_order(order_id)
+    if not row:
+        await query.message.reply_text(f"⚠️ الطلب #{order_id} غير موجود.")
+        return
+
+    history = get_conversation_history(row["telegram_id"], limit=15)
+    if not history:
+        await query.message.reply_text(
+            f"📜 لا توجد رسائل مسجلة بعد في محادثة العميل (الطلب #{order_id})."
+        )
+        return
+
+    lines = [f"📜 <b>سجل المحادثة — الطلب #{order_id} ({escape(row['customer_name'])})</b>\n"]
+    for item in history:
+        role = "العميل" if item["sender"] == "client" else "البوت/الإدارة"
+        ts = escape(item["created_at"][:16].replace("T", " "))
+        lines.append(f"• <b>{role}</b> [{ts}]: {escape(item['body'])}")
+
+    await query.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def admin_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -469,18 +582,77 @@ async def admin_status_callback(update: Update, context: ContextTypes.DEFAULT_TY
         parse_mode=ParseMode.HTML
     )
 
+    status_msg = f"📢 إشعار بحالة الطلب #{order_id}: <b>{escape(status)}</b>"
+    save_message(row["telegram_id"], order_id, "bot", f"تحديث الحالة: {status}")
     try:
         await context.bot.send_message(
             chat_id=row["telegram_id"],
-            text=f"📢 إشعار بحالة الطلب #{order_id}: <b>{escape(status)}</b>",
+            text=status_msg,
             parse_mode=ParseMode.HTML
         )
     except Exception:
         logger.exception("تعذر إرسال تحديث الحالة للعميل.")
 
 
-async def unknown_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("استخدم القائمة الرئيسية بالضغط على /start.")
+async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    save_customer(user)
+    text_body = update.message.text.strip()
+
+    # رد المدير عبر البوت
+    if is_admin(update) and context.user_data.get("admin_reply_order_id"):
+        order_id = context.user_data.pop("admin_reply_order_id")
+        row = get_order(order_id)
+        if not row:
+            await update.message.reply_text("الطلب غير موجود.")
+            return
+
+        save_message(row["telegram_id"], order_id, "bot", text_body)
+        try:
+            await context.bot.send_message(
+                chat_id=row["telegram_id"],
+                text=(
+                    f"💬 <b>رسالة من إدارة مؤسسة أبو نواف للمواشي (الطلب #{order_id}):</b>\n\n"
+                    f"{escape(text_body)}"
+                ),
+                parse_mode=ParseMode.HTML
+            )
+            await update.message.reply_text(
+                f"✅ تم إرسال ردك من البوت إلى العميل صاحب الطلب #{order_id}."
+            )
+        except Exception:
+            logger.exception("تعذر إرسال رد المدير عبر البوت.")
+            await update.message.reply_text("تعذر إرسال الرسالة للعميل.")
+        return
+
+    # رسالة من العميل تُحفظ وتُحوّل إلى المدير
+    if not is_admin(update):
+        latest_order_id = get_latest_order_id_for_user(user.id)
+        save_message(user.id, latest_order_id, "client", text_body)
+        context.user_data.pop("awaiting_support_message", None)
+
+        order_ref = f"#{latest_order_id}" if latest_order_id else "بدون طلب"
+        try:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"💬 <b>رسالة جديدة من عميل ({order_ref})</b>\n"
+                    f"• الاسم: {escape(user.full_name or 'عميل')}\n"
+                    f"• الرسالة: {escape(text_body)}"
+                ),
+                parse_mode=ParseMode.HTML,
+                reply_markup=admin_keyboard(latest_order_id) if latest_order_id else None
+            )
+        except Exception:
+            logger.exception("تعذر تحويل رسالة العميل إلى المدير.")
+
+        await update.message.reply_text(
+            "✅ تم استلام رسالتك وسيتم الرد عليك من البوت مباشرة.",
+            reply_markup=main_keyboard()
+        )
+        return
+
+    await update.message.reply_text("استخدم /admin لعرض الطلبات أو /start للقائمة الرئيسية.")
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -524,10 +696,12 @@ def main():
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(order_conversation)
     application.add_handler(CallbackQueryHandler(admin_status_callback, pattern=r"^status:"))
+    application.add_handler(CallbackQueryHandler(admin_reply_callback, pattern=r"^reply_user:"))
+    application.add_handler(CallbackQueryHandler(admin_chat_history_callback, pattern=r"^chat_history:"))
     application.add_handler(
         CallbackQueryHandler(menu_callback, pattern=r"^(home|product|payment|countries|contact)$")
     )
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
 
     webhook_url = f"{RENDER_EXTERNAL_URL}/{WEBHOOK_PATH}"
     logger.info("بدء تشغيل Webhook على المنفذ %s", PORT)
