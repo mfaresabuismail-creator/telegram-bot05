@@ -1,0 +1,15 @@
+{
+  "admin_id": 7490736362,
+  "product": {
+    "breed": "هولشتاين حلوب",
+    "age": "سنتان",
+    "milk_yield": "40–45 لتر يومياً",
+    "price_usd": 1100
+  },
+  "payment": {
+    "deposit_percent": 20,
+    "balance_percent": 80,
+    "network": "TRC20"
+  },
+  "contact_text": "للتواصل مع مؤسسة أبو نواف للمواشي، أرسل طلبك عبر خيار تقديم طلب وسيتواصل معك فريق المؤسسة."
+}
