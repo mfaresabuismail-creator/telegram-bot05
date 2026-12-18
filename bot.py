@@ -18,7 +18,7 @@ from telegram.ext import (
 )
 
 # ============================================================
-# 1. إعدادات التشغيل - يجب أن تسبق جميع الدوال
+# 1. إعدادات التشغيل
 # ============================================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -67,11 +67,7 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.getenv("DATABASE_PATH", str(DATA_DIR / "orders.db")))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-NAME, COUNTRY, PORT_NAME, QUANTITY, CONTACT = range(5)
-
-# ============================================================
-# 3. تسجيل الأحداث
-# ============================================================
+NAME, PORT_NAME, CONTACT, QUANTITY = range(4)
 
 logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
@@ -79,9 +75,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger("abu_nawaf_bot")
 
-# ============================================================
-# 4. التحقق من الإعدادات
-# ============================================================
 
 def validate_configuration():
     if not BOT_TOKEN:
@@ -90,7 +83,6 @@ def validate_configuration():
         raise RuntimeError("WEBHOOK_SECRET_TOKEN غير موجود.")
     if len(WEBHOOK_SECRET_TOKEN) < 16:
         raise RuntimeError("WEBHOOK_SECRET_TOKEN يجب أن يكون 16 حرفاً على الأقل.")
-
     allowed = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
     if not all(c in allowed for c in WEBHOOK_SECRET_TOKEN):
         raise RuntimeError("WEBHOOK_SECRET_TOKEN يحتوي أحرفاً غير مسموحة.")
@@ -102,8 +94,9 @@ def validate_configuration():
         raise RuntimeError("PORT غير صالح.")
     logger.info("تم التحقق من إعدادات التشغيل.")
 
+
 # ============================================================
-# 5. قاعدة البيانات
+# 3. قاعدة البيانات
 # ============================================================
 
 def db_connect():
@@ -120,7 +113,7 @@ def init_db():
                 telegram_id INTEGER NOT NULL,
                 username TEXT,
                 customer_name TEXT NOT NULL,
-                country TEXT NOT NULL,
+                country TEXT NOT NULL DEFAULT 'غير محدد',
                 port_name TEXT NOT NULL,
                 quantity INTEGER NOT NULL,
                 contact TEXT NOT NULL,
@@ -129,21 +122,9 @@ def init_db():
                 advance_amount INTEGER NOT NULL,
                 balance_amount INTEGER NOT NULL,
                 status TEXT NOT NULL DEFAULT 'جديد',
-                payment_status TEXT NOT NULL DEFAULT 'بانتظار الدفع',
-                receipt_file_id TEXT,
                 created_at TEXT NOT NULL
             )
         """)
-        cols = {
-            row["name"] for row in con.execute("PRAGMA table_info(orders)").fetchall()
-        }
-        if "payment_status" not in cols:
-            con.execute(
-                "ALTER TABLE orders ADD COLUMN payment_status TEXT NOT NULL DEFAULT 'بانتظار الدفع'"
-            )
-        if "receipt_file_id" not in cols:
-            con.execute("ALTER TABLE orders ADD COLUMN receipt_file_id TEXT")
-
         con.execute("""
             CREATE TABLE IF NOT EXISTS customers (
                 telegram_id INTEGER PRIMARY KEY,
@@ -186,11 +167,11 @@ def create_order(user, data):
             INSERT INTO orders (
                 telegram_id, username, customer_name, country, port_name,
                 quantity, contact, unit_price, total_price, advance_amount,
-                balance_amount, status, payment_status, created_at
+                balance_amount, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'جديد', 'بانتظار الدفع', ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'جديد', ?)
         """, (
-            user.id, user.username, data["name"], data["country"],
+            user.id, user.username, data["name"], data.get("country", "غير محدد"),
             data["port"], quantity, data["contact"], PRICE_PER_HEAD,
             total, advance, balance, datetime.now(timezone.utc).isoformat()
         ))
@@ -203,14 +184,6 @@ def get_recent_orders(limit=20):
         return con.execute(
             "SELECT * FROM orders ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
-
-
-def get_latest_order_by_customer(telegram_id):
-    with db_connect() as con:
-        return con.execute(
-            "SELECT * FROM orders WHERE telegram_id=? ORDER BY id DESC LIMIT 1",
-            (telegram_id,)
-        ).fetchone()
 
 
 def get_order(order_id):
@@ -228,33 +201,15 @@ def update_order_status(order_id, status):
         con.commit()
 
 
-def update_order_receipt(order_id, file_id):
-    with db_connect() as con:
-        con.execute(
-            "UPDATE orders SET receipt_file_id=?, payment_status='بانتظار المراجعة' WHERE id=?",
-            (file_id, order_id)
-        )
-        con.commit()
-
-
-def update_payment_status(order_id, payment_status):
-    with db_connect() as con:
-        con.execute(
-            "UPDATE orders SET payment_status=? WHERE id=?",
-            (payment_status, order_id)
-        )
-        con.commit()
-
 # ============================================================
-# 6. الأزرار والرسائل
+# 4. الأزرار والرسائل
 # ============================================================
 
 def main_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("🐄 عرض الأبقار والأسعار", callback_data="product")],
         [InlineKeyboardButton("📝 طلب تصدير / عرض سعر", callback_data="new_order")],
-        [InlineKeyboardButton("💳 شروط الدفع (20% مقدماً)", callback_data="payment")],
-        [InlineKeyboardButton("🧾 إرسال إيصال التحويل", callback_data="send_receipt_info")],
+        [InlineKeyboardButton("💳 شروط الدفع", callback_data="payment")],
         [InlineKeyboardButton("🌍 الدول التي نخدمها", callback_data="countries")],
         [InlineKeyboardButton("☎️ التواصل مع المؤسسة", callback_data="contact")],
     ])
@@ -266,68 +221,31 @@ def back_keyboard():
     ])
 
 
-def order_payment_keyboard(order_id):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🧾 إرسال إيصال الدفعة (20%)", callback_data=f"receipt:{order_id}")],
-        [InlineKeyboardButton("⬅️ القائمة الرئيسية", callback_data="home")],
-    ])
-
-
 def admin_keyboard(order_id):
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton("✅ قيد المعالجة", callback_data=f"status:{order_id}:قيد المعالجة"),
             InlineKeyboardButton("📦 تم التأكيد", callback_data=f"status:{order_id}:تم التأكيد"),
         ],
-        [
-            InlineKeyboardButton("❌ مرفوض", callback_data=f"status:{order_id}:مرفوض"),
-            InlineKeyboardButton("✉️ مراسلة العميل", callback_data=f"msg_user:{order_id}"),
-        ],
-        [InlineKeyboardButton("💳 إرسال المحفظة للعميل", callback_data=f"send_wallet:{order_id}")],
+        [InlineKeyboardButton("❌ مرفوض", callback_data=f"status:{order_id}:مرفوض")],
     ])
 
 
-def admin_receipt_keyboard(order_id):
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("💳 اعتماد الدفعة", callback_data=f"pay:{order_id}:مؤكد"),
-            InlineKeyboardButton("⚠️ رفض الإيصال", callback_data=f"pay:{order_id}:مرفوض"),
-        ],
-        [
-            InlineKeyboardButton("📦 تأكيد الطلب", callback_data=f"status:{order_id}:تم التأكيد"),
-            InlineKeyboardButton("✉️ مراسلة العميل", callback_data=f"msg_user:{order_id}"),
-        ],
-    ])
-
-
-def format_wallet_message(order_id=None, total=None, advance_amount=None, balance_amount=None):
-    header = (
-        f"💰 <b>حوّل 20% لإكمال طلبك #{order_id}</b>\n"
-        if order_id is not None
-        else "💰 <b>حوّل 20% لإكمال طلبك</b>\n"
-    )
-    details = ""
-    if total is not None:
-        details += f"• الإجمالي: <b>{total:,}$</b>\n"
-    if advance_amount is not None:
-        details += f"• المطلوب تحويله الآن (20%): <b>{advance_amount:,}$</b>\n"
-    else:
-        details += f"• المطلوب تحويله الآن (20%): <b>{ADVANCE_PER_HEAD:,}$ للرأس</b>\n"
-    if balance_amount is not None:
-        details += f"• المتبقي بعد الوصول (80%): <b>{balance_amount:,}$</b>\n"
-
+def format_wallet_message(order_id, total, advance_amount, balance_amount):
     return (
-        f"{header}"
-        f"{details}\n"
+        f"💰 <b>حوّل 20% لإكمال طلبك #{order_id}</b>\n\n"
+        f"• الإجمالي: <b>{total:,}$</b>\n"
+        f"• المطلوب تحويله الآن (20%): <b>{advance_amount:,}$</b>\n"
+        f"• المتبقي بعد الوصول (80%): <b>{balance_amount:,}$</b>\n\n"
         f"طريقة الدفع: <b>{PAYMENT_METHOD}</b>\n"
         "الشبكة: <b>TRC20</b>\n"
         f"Binance ID: <code>{BINANCE_ID}</code>\n"
-        f"عنوان المحفظة (TRC20):\n<code>{USDT_WALLET}</code>\n\n"
-        "بعد التحويل، أرسل صورة الإيصال أو ملف PDF هنا مباشرة."
+        f"عنوان المحفظة (TRC20):\n<code>{USDT_WALLET}</code>"
     )
 
+
 # ============================================================
-# 7. القائمة الرئيسية
+# 5. القائمة الرئيسية
 # ============================================================
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -367,9 +285,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "السعر يشمل الشحن والتخليص وفق العرض المعتمد.\n\n"
             "🐮 عجول التسمين: غير متوفرة حالياً."
         )
-        await query.edit_message_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard()
-        )
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard())
     elif data == "payment":
         text = (
             "💳 <b>شروط الدفع المعتمدة</b>\n\n"
@@ -381,155 +297,21 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"عنوان المحفظة:\n<code>{USDT_WALLET}</code>\n\n"
             "يرجى عدم إرسال الدفعة قبل اعتماد الطلب وإصدار تأكيد رسمي."
         )
-        await query.edit_message_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard()
-        )
-    elif data == "send_receipt_info":
-        last_order = get_latest_order_by_customer(update.effective_user.id)
-        if last_order:
-            context.user_data["pending_receipt_order_id"] = last_order["id"]
-            await query.edit_message_text(
-                format_wallet_message(
-                    order_id=last_order["id"],
-                    total=last_order["total_price"],
-                    advance_amount=last_order["advance_amount"],
-                    balance_amount=last_order["balance_amount"],
-                ),
-                parse_mode=ParseMode.HTML,
-                reply_markup=back_keyboard()
-            )
-        else:
-            await query.edit_message_text(
-                "لا يوجد طلب مسجل باسمك بعد. أنشئ طلباً أولاً من «طلب تصدير / عرض سعر».\n\n"
-                + format_wallet_message(),
-                parse_mode=ParseMode.HTML,
-                reply_markup=back_keyboard()
-            )
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard())
     elif data == "countries":
-        text = "🌍 <b>وجهات التصدير</b>\n\n" + "\n".join(
-            f"• {escape(c)}" for c in COUNTRIES
-        )
-        await query.edit_message_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard()
-        )
+        text = "🌍 <b>وجهات التصدير</b>\n\n" + "\n".join(f"• {escape(c)}" for c in COUNTRIES)
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard())
     elif data == "contact":
         await query.edit_message_text(
             "☎️ <b>التواصل مع مؤسسة أبو نواف للمواشي</b>\n\n"
-            "للاستفسار أو متابعة الطلب، أرسل طلبك من زر "
-            "«طلب تصدير / عرض سعر» وسيتم إشعار إدارة المؤسسة.",
+            "للاستفسار أو متابعة الطلب، أرسل طلبك من زر «طلب تصدير / عرض سعر».",
             parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard()
         )
 
 
-async def receipt_button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    _, order_id_raw = query.data.split(":", 1)
-    try:
-        order_id = int(order_id_raw)
-    except ValueError:
-        await query.message.reply_text("رقم الطلب غير صالح.")
-        return
-
-    row = get_order(order_id)
-    context.user_data["pending_receipt_order_id"] = order_id
-    if not row:
-        await query.message.reply_text(
-            format_wallet_message(order_id=order_id),
-            parse_mode=ParseMode.HTML,
-        )
-        return
-
-    await query.message.reply_text(
-        format_wallet_message(
-            order_id=order_id,
-            total=row["total_price"],
-            advance_amount=row["advance_amount"],
-            balance_amount=row["balance_amount"],
-        ),
-        parse_mode=ParseMode.HTML,
-        reply_markup=back_keyboard()
-    )
-
-
-async def handle_receipt_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    save_customer(update.effective_user)
-    msg = update.message
-    file_id = None
-    media_type = None
-
-    if msg.photo:
-        file_id = msg.photo[-1].file_id
-        media_type = "photo"
-    elif msg.document:
-        file_id = msg.document.file_id
-        media_type = "document"
-
-    if not file_id:
-        return
-
-    order_id = context.user_data.get("pending_receipt_order_id")
-    row = get_order(order_id) if order_id else get_latest_order_by_customer(update.effective_user.id)
-
-    if row:
-        update_order_receipt(row["id"], file_id)
-        context.user_data.pop("pending_receipt_order_id", None)
-        oid = row["id"]
-        cust_name = row["customer_name"]
-        cust_id = row["telegram_id"]
-        qty = row["quantity"]
-        total = row["total_price"]
-        advance = row["advance_amount"]
-        contact = row["contact"]
-    else:
-        oid = order_id or 0
-        cust_name = update.effective_user.full_name or "عميل"
-        cust_id = update.effective_user.id
-        qty = "غير محدد"
-        total = "غير محدد"
-        advance = "غير محدد"
-        contact = "غير متوفر"
-
-    await msg.reply_text(
-        f"✅ <b>تم استلام إيصال التحويل للطلب #{oid}</b>\n"
-        "تم إرساله مباشرة إلى إدارة المؤسسة للمراجعة.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=main_keyboard()
-    )
-
-    caption = (
-        f"🧾 <b>إيصال تحويل جديد — الطلب #{oid}</b>\n\n"
-        f"العميل: {escape(cust_name)}\n"
-        f"Telegram ID: <code>{cust_id}</code>\n"
-        f"التواصل: <code>{escape(str(contact))}</code>\n"
-        f"الكمية: {qty}\n"
-        f"الإجمالي: {total}$\n"
-        f"المقدم المطلوب (20%): {advance}$"
-    )
-
-    try:
-        if media_type == "photo":
-            await context.bot.send_photo(
-                chat_id=ADMIN_ID,
-                photo=file_id,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=admin_receipt_keyboard(oid) if oid else None
-            )
-        else:
-            await context.bot.send_document(
-                chat_id=ADMIN_ID,
-                document=file_id,
-                caption=caption,
-                parse_mode=ParseMode.HTML,
-                reply_markup=admin_receipt_keyboard(oid) if oid else None
-            )
-    except Exception:
-        logger.exception("تعذر إرسال إيصال التحويل إلى المدير.")
-
 # ============================================================
-# 8. إنشاء طلب التصدير
+# 6. طلب تصدير / عرض سعر (الاسم -> الميناء -> الهاتف -> الكمية)
 # ============================================================
 
 async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -537,7 +319,7 @@ async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer()
     context.user_data["order"] = {}
     await query.edit_message_text(
-        "📝 <b>طلب تصدير جديد</b>\n\nاكتب الاسم الكامل لصاحب الطلب:",
+        "📝 <b>طلب تصدير / عرض سعر</b>\n\n1️⃣ اكتب الاسم الكامل:",
         parse_mode=ParseMode.HTML
     )
     return NAME
@@ -546,44 +328,30 @@ async def order_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def order_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
     name = update.message.text.strip()
     if len(name) < 2 or len(name) > 100:
-        await update.message.reply_text("يرجى إدخال اسم صحيح.")
+        await update.message.reply_text("يرجى إدخال الاسم الكامل بشكل صحيح.")
         return NAME
-
     context.user_data["order"]["name"] = name
-    buttons = [
-        [InlineKeyboardButton(c, callback_data=f"country:{c}")]
-        for c in COUNTRIES
-    ]
-    await update.message.reply_text(
-        "🌍 اختر دولة الوصول:",
-        reply_markup=InlineKeyboardMarkup(buttons)
-    )
-    return COUNTRY
-
-
-async def order_country(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    country = query.data.split(":", 1)[1]
-
-    if country not in COUNTRIES:
-        await query.edit_message_text("الدولة غير صحيحة.")
-        context.user_data.pop("order", None)
-        return ConversationHandler.END
-
-    context.user_data["order"]["country"] = country
-    await query.edit_message_text("⚓ اكتب اسم ميناء الوصول في بلدك:")
+    await update.message.reply_text("2️⃣ اكتب ميناء الاستلام:")
     return PORT_NAME
 
 
 async def order_port(update: Update, context: ContextTypes.DEFAULT_TYPE):
     port = update.message.text.strip()
     if len(port) < 2 or len(port) > 120:
-        await update.message.reply_text("يرجى كتابة اسم ميناء صحيح.")
+        await update.message.reply_text("يرجى كتابة ميناء الاستلام بشكل صحيح.")
         return PORT_NAME
-
     context.user_data["order"]["port"] = port
-    await query.message.reply_text("🐄 كم عدد الأبقار المطلوبة؟")
+    await update.message.reply_text("3️⃣ أرسل رقم الهاتف مع مفتاح الدولة:")
+    return CONTACT
+
+
+async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    contact = update.message.text.strip()
+    if len(contact) < 5 or len(contact) > 100:
+        await update.message.reply_text("يرجى إدخال رقم هاتف صحيح.")
+        return CONTACT
+    context.user_data["order"]["contact"] = contact
+    await update.message.reply_text("4️⃣ كم عدد الأبقار المطلوبة؟")
     return QUANTITY
 
 
@@ -593,66 +361,40 @@ async def order_quantity(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("أدخل عدداً صحيحاً بين 1 و10000.")
         return QUANTITY
 
-    context.user_data["order"]["quantity"] = int(raw)
-    await update.message.reply_text(
-        "📞 أرسل رقم هاتفك مع مفتاح الدولة أو وسيلة التواصل المناسبة:"
-    )
-    return CONTACT
-
-
-async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    contact = update.message.text.strip()
-    if len(contact) < 5 or len(contact) > 100:
-        await update.message.reply_text("يرجى إدخال وسيلة تواصل صحيحة.")
-        return CONTACT
-
     data = context.user_data["order"]
-    data["contact"] = contact
+    data["quantity"] = int(raw)
+    data["country"] = "غير محدد"
 
-    order_id, total, advance, balance = create_order(
-        update.effective_user, data
-    )
-    context.user_data["pending_receipt_order_id"] = order_id
+    order_id, total, advance, balance = create_order(update.effective_user, data)
 
-    summary_and_wallet = (
-        f"✅ <b>تم تسجيل طلبك بنجاح</b>\n\n"
-        f"رقم الطلب: <code>#{order_id}</code>\n"
-        f"الاسم: {escape(data['name'])}\n"
-        f"الدولة: {escape(data['country'])}\n"
-        f"ميناء الوصول: {escape(data['port'])}\n"
-        f"الكمية: {data['quantity']} رأس\n"
-        f"التواصل: <code>{escape(contact)}</code>\n\n"
-        + format_wallet_message(
-            order_id=order_id,
-            total=total,
-            advance_amount=advance,
-            balance_amount=balance,
-        )
+    client_msg = (
+        f"✅ <b>تم تسجيل طلبك #{order_id}</b>\n"
+        f"• الاسم: {escape(data['name'])}\n"
+        f"• ميناء الاستلام: {escape(data['port'])}\n"
+        f"• الهاتف: <code>{escape(data['contact'])}</code>\n"
+        f"• الكمية: {data['quantity']} رأس\n\n"
+        + format_wallet_message(order_id, total, advance, balance)
     )
     await update.message.reply_text(
-        summary_and_wallet,
+        client_msg,
         parse_mode=ParseMode.HTML,
-        reply_markup=order_payment_keyboard(order_id),
+        reply_markup=main_keyboard()
     )
 
-    admin_text = (
-        f"🔔 <b>طلب تصدير جديد #{order_id}</b>\n\n"
-        f"العميل: {escape(data['name'])}\n"
-        f"Telegram ID: <code>{update.effective_user.id}</code>\n"
-        f"Username: @{escape(update.effective_user.username or 'غير متوفر')}\n"
-        f"الدولة: {escape(data['country'])}\n"
-        f"الميناء: {escape(data['port'])}\n"
-        f"الكمية: {data['quantity']}\n"
-        f"التواصل: <code>{escape(contact)}</code>\n"
-        f"الإجمالي: {total:,}$\n"
-        f"المقدم (20%): {advance:,}$\n"
-        f"المتبقي (80%): {balance:,}$"
+    admin_msg = (
+        f"🔔 <b>إشعار طلب جديد #{order_id} — الحالة: جديد</b>\n\n"
+        f"• الاسم: {escape(data['name'])}\n"
+        f"• ميناء الاستلام: {escape(data['port'])}\n"
+        f"• الهاتف: <code>{escape(data['contact'])}</code>\n"
+        f"• الكمية: {data['quantity']} رأس\n"
+        f"• الإجمالي: {total:,}$\n"
+        f"• المطلوب (20%): {advance:,}$\n"
+        f"• المتبقي (80%): {balance:,}$"
     )
-
     try:
         await context.bot.send_message(
             chat_id=ADMIN_ID,
-            text=admin_text,
+            text=admin_msg,
             parse_mode=ParseMode.HTML,
             reply_markup=admin_keyboard(order_id)
         )
@@ -665,19 +407,16 @@ async def order_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel_order(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("order", None)
-    await update.message.reply_text(
-        "تم إلغاء إنشاء الطلب.", reply_markup=main_keyboard()
-    )
+    await update.message.reply_text("تم إلغاء الطلب.", reply_markup=main_keyboard())
     return ConversationHandler.END
 
+
 # ============================================================
-# 9. لوحة المدير والتواصل مع الزبون
+# 7. لوحة المدير
 # ============================================================
 
 def is_admin(update: Update):
-    return bool(
-        update.effective_user and update.effective_user.id == ADMIN_ID
-    )
+    return bool(update.effective_user and update.effective_user.id == ADMIN_ID)
 
 
 async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -690,130 +429,38 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("لا توجد طلبات مسجلة حتى الآن.")
         return
 
-    await update.message.reply_text(
-        f"📋 <b>لوحة إدارة الطلبات</b> — عدد الطلبات: {len(rows)}",
-        parse_mode=ParseMode.HTML
-    )
-
     for row in rows:
         text = (
-            f"📦 <b>طلب #{row['id']}</b>\n"
-            f"العميل: {escape(row['customer_name'])}\n"
-            f"Telegram ID: <code>{row['telegram_id']}</code>\n"
-            f"التواصل: <code>{escape(row['contact'])}</code>\n"
-            f"الدولة: {escape(row['country'])}\n"
-            f"الميناء: {escape(row['port_name'])}\n"
-            f"الكمية: {row['quantity']} رأس\n"
-            f"الإجمالي: {row['total_price']:,}$\n"
-            f"المقدم (20%): {row['advance_amount']:,}$\n"
-            f"حالة الدفع: <b>{escape(row['payment_status'])}</b>\n"
-            f"الحالة: <b>{escape(row['status'])}</b>\n"
-            f"تاريخ التسجيل: {escape(row['created_at'][:19])}"
+            f"📦 <b>طلب #{row['id']}</b> — الحالة: <b>{escape(row['status'])}</b>\n"
+            f"• الاسم: {escape(row['customer_name'])}\n"
+            f"• الميناء: {escape(row['port_name'])}\n"
+            f"• الهاتف: <code>{escape(row['contact'])}</code>\n"
+            f"• الكمية: {row['quantity']} رأس\n"
+            f"• الإجمالي: {row['total_price']:,}$ (20%: {row['advance_amount']:,}$)"
         )
-        await update.message.reply_text(
-            text, parse_mode=ParseMode.HTML,
-            reply_markup=admin_keyboard(row["id"])
-        )
-
-
-async def admin_message_user_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not is_admin(update):
-        await query.answer("غير مصرح لك.", show_alert=True)
-        return
-
-    await query.answer()
-    _, order_id_raw = query.data.split(":", 1)
-    try:
-        order_id = int(order_id_raw)
-    except ValueError:
-        await query.message.reply_text("رقم الطلب غير صالح.")
-        return
-
-    row = get_order(order_id)
-    if not row:
-        await query.message.reply_text(f"الطلب #{order_id} غير موجود في قاعدة البيانات الحالية.")
-        return
-
-    context.user_data["admin_reply_order_id"] = order_id
-    await query.message.reply_text(
-        f"✉️ اكتب الرسالة التي تريد إرسالها للعميل <b>{escape(row['customer_name'])}</b> "
-        f"(الطلب #{order_id}):\nأو أرسل /cancel للإلغاء.",
-        parse_mode=ParseMode.HTML
-    )
-
-
-async def admin_send_wallet_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not is_admin(update):
-        await query.answer("غير مصرح لك.", show_alert=True)
-        return
-
-    await query.answer()
-    _, order_id_raw = query.data.split(":", 1)
-    try:
-        order_id = int(order_id_raw)
-    except ValueError:
-        await query.message.reply_text("رقم الطلب غير صالح.")
-        return
-
-    row = get_order(order_id)
-    if not row:
-        await query.message.reply_text(f"الطلب #{order_id} غير موجود في قاعدة البيانات الحالية.")
-        return
-
-    try:
-        await context.bot.send_message(
-            chat_id=row["telegram_id"],
-            text=format_wallet_message(
-                order_id=order_id,
-                total=row["total_price"],
-                advance_amount=row["advance_amount"],
-                balance_amount=row["balance_amount"],
-            ),
-            parse_mode=ParseMode.HTML,
-            reply_markup=order_payment_keyboard(order_id),
-        )
-        await query.message.reply_text(
-            f"✅ تم إرسال بيانات المحفظة للعميل صاحب الطلب #{order_id}."
-        )
-    except Exception:
-        logger.exception("تعذر إرسال بيانات المحفظة للعميل.")
-        await query.message.reply_text("تعذر إرسال بيانات المحفظة للعميل.")
+        await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=admin_keyboard(row["id"]))
 
 
 async def admin_status_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not is_admin(update):
-        await query.answer("غير مصرح لك باستخدام هذه الوظيفة.", show_alert=True)
+        await query.answer("غير مصرح لك.", show_alert=True)
         return
 
     await query.answer()
-    parts = query.data.split(":", 2)
-    if len(parts) != 3:
-        await query.message.reply_text("بيانات التحديث غير صالحة.")
-        return
-
-    _, order_id_raw, status = parts
+    _, order_id_raw, status = query.data.split(":", 2)
     if status not in ["قيد المعالجة", "تم التأكيد", "مرفوض"]:
         await query.message.reply_text("حالة الطلب غير صالحة.")
         return
 
-    try:
-        order_id = int(order_id_raw)
-    except ValueError:
-        await query.message.reply_text("رقم الطلب غير صالح.")
-        return
-
+    order_id = int(order_id_raw)
     row = get_order(order_id)
     if not row:
         try:
             await query.edit_message_reply_markup(reply_markup=None)
         except Exception:
             pass
-        await query.message.reply_text(
-            f"⚠️ الطلب #{order_id} غير موجود في قاعدة البيانات الحالية. استخدم /admin لعرض الطلبات الحالية."
-        )
+        await query.message.reply_text(f"⚠️ الطلب #{order_id} غير موجود في قاعدة البيانات الحالية.")
         return
 
     update_order_status(order_id, status)
@@ -823,114 +470,29 @@ async def admin_status_callback(update: Update, context: ContextTypes.DEFAULT_TY
     )
 
     try:
-        extra_wallet = ""
-        if status == "تم التأكيد":
-            extra_wallet = "\n\n" + format_wallet_message(
-                order_id=order_id,
-                total=row["total_price"],
-                advance_amount=row["advance_amount"],
-                balance_amount=row["balance_amount"],
-            )
         await context.bot.send_message(
             chat_id=row["telegram_id"],
-            text=f"📢 تحديث على طلبك رقم #{order_id}:\nالحالة الجديدة: {status}{extra_wallet}",
-            parse_mode=ParseMode.HTML if extra_wallet else None,
-            reply_markup=order_payment_keyboard(order_id) if status == "تم التأكيد" else None,
+            text=f"📢 إشعار بحالة الطلب #{order_id}: <b>{escape(status)}</b>",
+            parse_mode=ParseMode.HTML
         )
     except Exception:
         logger.exception("تعذر إرسال تحديث الحالة للعميل.")
 
 
-async def admin_payment_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not is_admin(update):
-        await query.answer("غير مصرح لك باستخدام هذه الوظيفة.", show_alert=True)
-        return
-
-    await query.answer()
-    parts = query.data.split(":", 2)
-    if len(parts) != 3:
-        await query.message.reply_text("بيانات الدفع غير صالحة.")
-        return
-
-    _, order_id_raw, pay_status = parts
-    if pay_status not in ["مؤكد", "مرفوض"]:
-        await query.message.reply_text("حالة الدفع غير صالحة.")
-        return
-
-    try:
-        order_id = int(order_id_raw)
-    except ValueError:
-        await query.message.reply_text("رقم الطلب غير صالح.")
-        return
-
-    row = get_order(order_id)
-    if not row:
-        await query.message.reply_text(f"⚠️ الطلب #{order_id} غير موجود في قاعدة البيانات الحالية.")
-        return
-
-    update_payment_status(order_id, pay_status)
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        pass
-    await query.message.reply_text(
-        f"💳 تم تحديث حالة الدفع للطلب #{order_id} إلى: <b>{escape(pay_status)}</b>",
-        parse_mode=ParseMode.HTML
-    )
-
-    try:
-        await context.bot.send_message(
-            chat_id=row["telegram_id"],
-            text=f"💳 تحديث على دفعة الطلب #{order_id}: {pay_status}"
-        )
-    except Exception:
-        logger.exception("تعذر إرسال تحديث الدفع للعميل.")
-
-# ============================================================
-# 10. توجيه الرسائل
-# ============================================================
-
-async def text_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if is_admin(update) and context.user_data.get("admin_reply_order_id"):
-        order_id = context.user_data.pop("admin_reply_order_id")
-        row = get_order(order_id)
-        if not row:
-            await update.message.reply_text("الطلب غير موجود.")
-            return
-
-        message_text = update.message.text.strip()
-        try:
-            await context.bot.send_message(
-                chat_id=row["telegram_id"],
-                text=(
-                    f"✉️ <b>رسالة من إدارة مؤسسة أبو نواف للمواشي (الطلب #{order_id}):</b>\n\n"
-                    f"{escape(message_text)}"
-                ),
-                parse_mode=ParseMode.HTML,
-            )
-            await update.message.reply_text(
-                f"✅ تم إرسال رسالتك إلى العميل صاحب الطلب #{order_id}."
-            )
-        except Exception:
-            logger.exception("تعذر إرسال رسالة المدير للعميل.")
-            await update.message.reply_text("تعذر إرسال الرسالة للعميل.")
-        return
-
-    await unknown_text(update, context)
-
-
 async def unknown_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "لا أفهم هذا الطلب. استخدم القائمة الرئيسية بالضغط على /start."
-    )
+    await update.message.reply_text("استخدم القائمة الرئيسية بالضغط على /start.")
+
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.exception("حدث خطأ غير متوقع أثناء معالجة التحديث.", exc_info=context.error)
 
 
 async def post_init(application: Application):
     logger.info("تم تجهيز بوت مؤسسة أبو نواف للمواشي.")
 
+
 # ============================================================
-# 11. تشغيل البوت
+# 8. تشغيل البوت
 # ============================================================
 
 def main():
@@ -943,15 +505,15 @@ def main():
         .post_init(post_init)
         .build()
     )
+    application.add_error_handler(error_handler)
 
     order_conversation = ConversationHandler(
         entry_points=[CallbackQueryHandler(order_start, pattern="^new_order$")],
         states={
             NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_name)],
-            COUNTRY: [CallbackQueryHandler(order_country, pattern=r"^country:")],
             PORT_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_port)],
-            QUANTITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_quantity)],
             CONTACT: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_contact)],
+            QUANTITY: [MessageHandler(filters.TEXT & ~filters.COMMAND, order_quantity)],
         },
         fallbacks=[CommandHandler("cancel", cancel_order)],
         allow_reentry=True,
@@ -961,24 +523,11 @@ def main():
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("admin", admin_command))
     application.add_handler(order_conversation)
-
     application.add_handler(CallbackQueryHandler(admin_status_callback, pattern=r"^status:"))
-    application.add_handler(CallbackQueryHandler(admin_payment_callback, pattern=r"^pay:"))
-    application.add_handler(CallbackQueryHandler(receipt_button_callback, pattern=r"^receipt:"))
-    application.add_handler(CallbackQueryHandler(admin_message_user_callback, pattern=r"^msg_user:"))
-    application.add_handler(CallbackQueryHandler(admin_send_wallet_callback, pattern=r"^send_wallet:"))
     application.add_handler(
-        CallbackQueryHandler(
-            menu_callback,
-            pattern=r"^(home|product|payment|send_receipt_info|countries|contact)$"
-        )
+        CallbackQueryHandler(menu_callback, pattern=r"^(home|product|payment|countries|contact)$")
     )
-    application.add_handler(
-        MessageHandler(filters.PHOTO | filters.Document.ALL, handle_receipt_upload)
-    )
-    application.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, text_router)
-    )
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
 
     webhook_url = f"{RENDER_EXTERNAL_URL}/{WEBHOOK_PATH}"
     logger.info("بدء تشغيل Webhook على المنفذ %s", PORT)
